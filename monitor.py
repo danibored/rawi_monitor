@@ -8,7 +8,7 @@ BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
 # Cambia a True una vez si quieres recibir un mensaje de prueba en Telegram
-TEST_TELEGRAM = False
+TEST_TELEGRAM = True
 
 # Ticketeras: basta con que aparezca "rawayana"
 TICKETERAS = {
