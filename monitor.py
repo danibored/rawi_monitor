@@ -1,9 +1,14 @@
+import html
 import os
+from urllib.parse import urljoin
 import requests
 from playwright.sync_api import sync_playwright
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+
+# Cambia a True una vez si quieres recibir un mensaje de prueba en Telegram
+TEST_TELEGRAM = False
 
 # Ticketeras: basta con que aparezca "rawayana"
 TICKETERAS = {
@@ -12,12 +17,12 @@ TICKETERAS = {
     "Ticketplate": "https://www.ticketplate.com/",
     "Mi Tickera": "https://www.mitickera.com/",
     "Passline VE": "https://www.passline.com/sitio-evento/venezuela",
-    "Taquilla Venezuela": "https://taquillavenezuela.com/",
+    # Agrega aquí la URL exacta de Taquilla Venezuela si confirman dominio activo
 }
 
-# Webs oficiales: buscan palabras clave específicas del show en Caracas
+# Webs oficiales: buscan señales específicas del show en Venezuela / Caracas
 WEBS_OFICIALES = {
-    "Rawayana Web": "https://rawayana.com/",
+    "Rawayana Web": "https://www.rawayana.com/",
     "Donde es el After (Tour)": "https://dondeeselafter.com/rawayana-tour",
 }
 
@@ -25,19 +30,28 @@ KEYWORDS_TICKETERAS = ["rawayana"]
 KEYWORDS_OFICIALES = [
     "monumental",
     "caracas",
+    "venezuela",
     "ticketmundo",
     "maketicket",
     "ticketplate",
     "mitickera",
     "passline",
-    "preventa",
     "banesco",
+    "+58",
+]
+
+CLOUDFLARE_SIGNS = [
+    "just a moment",
+    "attention required",
+    "verify you are human",
+    "access denied",
+    "checking your browser",
 ]
 
 
 def enviar_telegram(mensaje: str):
     if not BOT_TOKEN or not CHAT_ID:
-        print("Faltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID.")
+        print("[ERROR] Faltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID.")
         return
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
@@ -48,29 +62,108 @@ def enviar_telegram(mensaje: str):
     }
     try:
         r = requests.post(url, json=payload, timeout=15)
-        r.raise_for_status()
+        if not r.ok:
+            print(f"[ERROR] Telegram respondió {r.status_code}: {r.text}")
+        else:
+            print("[OK] Mensaje enviado a Telegram.")
     except Exception as e:
-        print(f"Error enviando a Telegram: {e}")
+        print(f"[ERROR] Enviando a Telegram: {e}")
 
 
-def revisar_sitio(page, nombre: str, url: str, keywords: list[str]) -> list[str]:
-    try:
-        print(f"Revisando {nombre} ({url})...")
-        page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(4000)  # Espera carga de JS dinámico
-        texto = page.inner_text("body").lower()
-        encontradas = [kw for kw in keywords if kw in texto]
-        return encontradas
-    except Exception as e:
-        print(f"[ERROR] {nombre}: {e}")
-        return []
+def revisar_sitio(page, nombre: str, url: str, keywords: list[str]):
+    for intento in range(2):
+        try:
+            print(f"Revisando {nombre} ({url})...")
+            page.goto(url, wait_until="domcontentloaded", timeout=35000)
+            page.wait_for_timeout(3500)
+
+            # Scroll suave para disparar carga de tarjetas lazy-load
+            page.evaluate("window.scrollTo(0, document.body.scrollHeight * 0.5)")
+            page.wait_for_timeout(1500)
+
+            titulo = (page.title() or "").strip()
+            datos = page.evaluate(
+                """() => {
+                    const text = document.body ? document.body.innerText : "";
+                    const alts = Array.from(document.querySelectorAll("img[alt]"))
+                        .map(img => img.getAttribute("alt") || "")
+                        .join(" ");
+                    const links = Array.from(document.querySelectorAll("a[href]"))
+                        .map(a => ({
+                            href: a.getAttribute("href") || "",
+                            text: (a.innerText || "").trim()
+                        }));
+                    return { text, alts, links };
+                }"""
+            )
+
+            texto_limpio = datos["text"] or ""
+            alts_limpio = datos["alts"] or ""
+            links = datos["links"] or []
+
+            hrefs_texto = " ".join(l["href"] for l in links)
+            contenido_total = f"{titulo} {texto_limpio} {alts_limpio} {hrefs_texto}".lower()
+
+            # Diagnóstico útil en logs
+            print(f"  -> Título: '{titulo[:60]}' | Texto leído: {len(texto_limpio)} chars")
+            if any(sign in contenido_total for sign in CLOUDFLARE_SIGNS):
+                print(f"  -> [POSIBLE BLOQUEO] {nombre} mostró pantalla anti-bot/Cloudflare.")
+                return [], []
+
+            encontradas = [kw for kw in keywords if kw in contenido_total]
+
+            # Extraer enlaces directos relevantes (máximo 3)
+            enlaces_directos = []
+            vistos = set()
+            for link in links:
+                href = link["href"].strip()
+                if not href or href.startswith(("javascript:", "mailto:", "tel:", "#")):
+                    continue
+                combinado = f"{href} {link['text']}".lower()
+                if any(kw in combinado for kw in keywords):
+                    url_completa = urljoin(url, href)
+                    if url_completa not in vistos:
+                        vistos.add(url_completa)
+                        enlaces_directos.append(url_completa)
+                if len(enlaces_directos) >= 3:
+                    break
+
+            return encontradas, enlaces_directos
+
+        except Exception as e:
+            if intento == 0:
+                print(f"  -> Falló intento 1 en {nombre}, reintentando... ({e})")
+                page.wait_for_timeout(2000)
+            else:
+                print(f"[ERROR] {nombre}: {e}")
+                return [], []
+
+    return [], []
+
+
+def formatear_alerta(icono: str, nombre: str, url: str, hits: list[str], enlaces: list[str]) -> str:
+    bloque = (
+        f"{icono} <b>{html.escape(nombre)}</b>\n"
+        f"Detectado: <code>{html.escape(', '.join(hits))}</code>\n"
+        f"Web: {html.escape(url)}"
+    )
+    if enlaces:
+        lista_enlaces = "\n".join(f"• {html.escape(e)}" for e in enlaces)
+        bloque += f"\nEnlaces directos:\n{lista_enlaces}"
+    return bloque
 
 
 def main():
+    if TEST_TELEGRAM:
+        enviar_telegram("✅ <b>Prueba exitosa:</b> Tu monitor de entradas de Rawayana está conectado a Telegram.")
+
     alertas = []
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
         context = browser.new_context(
             user_agent=(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -78,18 +171,20 @@ def main():
                 "Chrome/131.0.0.0 Safari/537.36"
             ),
             locale="es-VE",
+            viewport={"width": 1366, "height": 768},
+            ignore_https_errors=True,
         )
         page = context.new_page()
 
         for nombre, url in TICKETERAS.items():
-            hits = revisar_sitio(page, nombre, url, KEYWORDS_TICKETERAS)
+            hits, enlaces = revisar_sitio(page, nombre, url, KEYWORDS_TICKETERAS)
             if hits:
-                alertas.append(f"🎟️ <b>{nombre}</b>\nDetectado: {', '.join(hits)}\n{url}")
+                alertas.append(formatear_alerta("🎟️", nombre, url, hits, enlaces))
 
         for nombre, url in WEBS_OFICIALES.items():
-            hits = revisar_sitio(page, nombre, url, KEYWORDS_OFICIALES)
+            hits, enlaces = revisar_sitio(page, nombre, url, KEYWORDS_OFICIALES)
             if hits:
-                alertas.append(f"🌐 <b>{nombre}</b>\nDetectado: {', '.join(hits)}\n{url}")
+                alertas.append(formatear_alerta("🌐", nombre, url, hits, enlaces))
 
         browser.close()
 
