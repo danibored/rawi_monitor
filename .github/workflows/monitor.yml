@@ -23,6 +23,14 @@ jobs:
           playwright install chromium
           playwright install-deps chromium
 
+      - name: Restaurar estado de alertas
+        uses: actions/cache@v4
+        with:
+          path: state.json
+          key: rawi-state-${{ github.run_id }}
+          restore-keys: |
+            rawi-state-
+
       - name: Ejecutar monitor
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}

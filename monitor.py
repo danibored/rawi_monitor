@@ -1,5 +1,8 @@
+import hashlib
 import html
+import json
 import os
+from pathlib import Path
 from urllib.parse import urljoin
 import requests
 from playwright.sync_api import sync_playwright
@@ -7,8 +10,9 @@ from playwright.sync_api import sync_playwright
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-# Cambia a True una vez si quieres recibir un mensaje de prueba en Telegram
-TEST_TELEGRAM = True
+# Activa con variable de entorno TEST_TELEGRAM=true para enviar mensaje de prueba
+TEST_TELEGRAM = os.environ.get("TEST_TELEGRAM", "false").lower() == "true"
+STATE_FILE = Path(__file__).parent / "state.json"
 
 # Ticketeras: basta con que aparezca "rawayana"
 TICKETERAS = {
@@ -153,11 +157,38 @@ def formatear_alerta(icono: str, nombre: str, url: str, hits: list[str], enlaces
     return bloque
 
 
+def cargar_estado() -> set[str]:
+    if not STATE_FILE.exists():
+        return set()
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return set(data.get("vistos", []))
+    except Exception:
+        return set()
+
+
+def guardar_estado(vistos: set[str]):
+    try:
+        STATE_FILE.write_text(
+            json.dumps({"vistos": sorted(vistos)}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        print(f"[ERROR] Guardando estado: {e}")
+
+
+def clave_alerta(nombre: str, hits: list[str], enlaces: list[str]) -> str:
+    base = f"{nombre}|{','.join(sorted(hits))}|{','.join(sorted(enlaces))}"
+    return hashlib.sha256(base.encode("utf-8")).hexdigest()[:16]
+
+
 def main():
     if TEST_TELEGRAM:
         enviar_telegram("✅ <b>Prueba exitosa:</b> Tu monitor de entradas de Rawayana está conectado a Telegram.")
 
+    vistos = cargar_estado()
     alertas = []
+    nuevos_vistos = set(vistos)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -179,12 +210,22 @@ def main():
         for nombre, url in TICKETERAS.items():
             hits, enlaces = revisar_sitio(page, nombre, url, KEYWORDS_TICKETERAS)
             if hits:
-                alertas.append(formatear_alerta("🎟️", nombre, url, hits, enlaces))
+                clave = clave_alerta(nombre, hits, enlaces)
+                if clave not in vistos:
+                    nuevos_vistos.add(clave)
+                    alertas.append(formatear_alerta("🎟️", nombre, url, hits, enlaces))
+                else:
+                    print(f"  -> {nombre}: ya notificado anteriormente.")
 
         for nombre, url in WEBS_OFICIALES.items():
             hits, enlaces = revisar_sitio(page, nombre, url, KEYWORDS_OFICIALES)
             if hits:
-                alertas.append(formatear_alerta("🌐", nombre, url, hits, enlaces))
+                clave = clave_alerta(nombre, hits, enlaces)
+                if clave not in vistos:
+                    nuevos_vistos.add(clave)
+                    alertas.append(formatear_alerta("🌐", nombre, url, hits, enlaces))
+                else:
+                    print(f"  -> {nombre}: ya notificado anteriormente.")
 
         browser.close()
 
@@ -192,6 +233,7 @@ def main():
         mensaje = "🚨 <b>¡NOVEDAD DE RAWAYANA DETECTADA!</b>\n\n" + "\n\n".join(alertas)
         print("Enviando alerta a Telegram...")
         enviar_telegram(mensaje)
+        guardar_estado(nuevos_vistos)
     else:
         print("Sin novedades en esta revisión.")
 
